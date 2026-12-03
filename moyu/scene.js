@@ -97,8 +97,13 @@
     // 硬切会让焦散、干岸的模糊/压暗和涟漪的边界沿着一条可见的折线突然停住。
     // 红底是不透明的，所以糊出来的半透明边缘落上去就是「暗红」，red 通道平滑地从 0 爬到 255；
     // 着色器只读 .r，这样不用改任何 shader 就能拿到渐变。不支持 canvas filter 时退化成硬边。
-    const feather = ctx.filter !== undefined ? Math.max(2, Math.round(c.width * .003)) : 0;
-    if (feather) ctx.filter = `blur(${feather}px)`;
+    // 2 屏幕像素的羽化：水岸、石头和前景遮挡统一用同一个软化量。
+    // 标注轮廓和画出来的边缘总有 1-2px 出入，硬切会让焦散、干岸的压暗和涟漪沿着一条可见的折线
+    // 突然停住，鱼从石头/柱子后面过时也是被一刀切断。掩膜是按半分辨率采样的，所以这里把 2px
+    // 折算成掩膜像素（2 × 掩膜宽 / 屏幕宽），下限 1 像素——再小就等于没糊。
+    const feather = ctx.filter !== undefined ? Math.max(1, Math.round(2 * c.width / width)) : 0;
+    const soft = feather ? `blur(${feather}px)` : 'none';
+    if (feather) ctx.filter = soft;
     ctx.fillStyle='rgb(0,0,0)';
     for(const w of (map.waters||[map.water])){path(w);ctx.fill();}
     if (feather) ctx.filter='none';
@@ -114,10 +119,14 @@
       for(const w of (map.waters||[map.water])){path(w);ctx.fill();}
       ctx.restore();
     }
-    // 石头和遮挡画在水之后：它们是硬边物体，焦散就该停在石头上。
-    // 前景结构（龙门柱子、石拱）也在这个掩膜里，锦鲤、乌龟、鱼食从后面过就会被压暗糊掉。
+    // 石头和遮挡画在水之后：它们是硬边物体，焦散就该停在石头上，但停得太硬就是一圈刀口。
+    // 用同一条羽化量，石头边缘的焦散/暗部/涟漪会在这 2px 里淡进去，锦鲤从柱子后面过也不会
+    // 被齐边裁断。前景结构（龙门柱子、石拱）也在这个掩膜里，锦鲤、乌龟、鱼食从后面过就会被
+    // 压暗糊掉。
+    if (feather) ctx.filter = soft;
     ctx.fillStyle='rgb(255,0,0)';
     for(const rock of [...(map.rocks||[]),...(map.occluders||[])]){path(rock);ctx.fill();}
+    if (feather) ctx.filter='none';
     for (const f of defs) {
       // Rocks belong to the traced bank/rock polygons above. Their weather-effect
       // ellipses are only drawing bounds, not extra patches of dry land.
@@ -129,12 +138,24 @@
     if (image) {
       const canopy = document.createElement('canvas');canopy.width=c.width;canopy.height=c.height;
       const cc = canopy.getContext('2d', { willReadFrequently: true });
+      // 树冠只从这张画的一块角上取色（CANOPIES 那个多边形），底下再拿同一个多边形裁一刀。以前是整张
+      // 2560×1440 逐像素算一遍 alpha，四个通道、每个像素五次 smoothstep——三百七十万像素，单这一项
+      // 就是半秒的主线程停顿，全落在首屏那几秒里。只处理多边形自己的外接矩形，结果逐像素相同。
+      const poly = CANOPIES[season] || CANOPIES.spring;
+      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+      for (const [u, v] of poly) {
+        x0 = Math.min(x0, u); y0 = Math.min(y0, v); x1 = Math.max(x1, u); y1 = Math.max(y1, v);
+      }
+      // 多留一像素给抗锯齿的边缘：多边形自己那一刀会把外边切掉，但取样框不能贴着轮廓卡。
+      const bx = Math.max(0, Math.floor(x0 * c.width) - 1), by = Math.max(0, Math.floor(y0 * c.height) - 1);
+      const bw = Math.min(c.width - bx, Math.ceil((x1 - x0) * c.width) + 2);
+      const bh = Math.min(c.height - by, Math.ceil((y1 - y0) * c.height) + 2);
       let pixels;
       try {
         cc.drawImage(image,0,0,c.width,c.height);
-        pixels=cc.getImageData(0,0,c.width,c.height);
+        pixels=cc.getImageData(bx,by,bw,bh);
       } catch (error) {
-        // A host that disallows image readback must not break season switching or stop prewarming.
+        // A host that disallows image readback must not break season switching.
         console.warn('Canopy pixels unavailable; preserving the shoreline mask',error);
         return c;
       }
@@ -143,8 +164,8 @@
         const alpha=canopyAlpha(data[i],data[i+1],data[i+2],season);
         data[i]=255;data[i+1]=data[i+2]=0;data[i+3]=Math.round(alpha*255);
       }
-      cc.putImageData(pixels,0,0);
-      ctx.save();path(CANOPIES[season]||CANOPIES.spring);ctx.clip();
+      cc.putImageData(pixels,bx,by);
+      ctx.save();path(poly);ctx.clip();
       // Red alone: branches do not touch the water, so no lotus wet line or contact shadow.
       ctx.drawImage(canopy,0,0);ctx.restore();
     }
@@ -2089,7 +2110,7 @@
       // The full open-pond curve (.55 + .9t) overdid it on these stacked terraces — the far fish
       // became specks. This ramp keeps the perspective legible without exaggeration. Temporal
       // easing below still stops the same fish from pulsing when her depth reading jitters.
-      const depthT = this.surfaceDepth(cx, cy);
+      const depthT = clamp(this.surfaceDepth(cx, cy), 0, 1);
       // 上潭到近水要有真正的远近差：原来 .68~1.23 只差 1.6 倍，上潭的鱼看着和近处一样大。
       // 现在下界压到 .54、上界基本不动，比例拉到 1.9 倍，上潭才像"远处的小水洼"。
       const view = p ? { k: .54 + .64 * depthT, squash: .78 + .22 * depthT } : portrait;
@@ -2107,7 +2128,10 @@
         // 这一帧 26、下一帧 28 是常事（鱼在岸边蹭），直接拿来算会让整条鱼一缩一胀，
         // 看着就是在抽——所以先给余量过一道低通，尺寸只跟着"整体靠不靠岸"走。
         const clr = this.sim.habitat.sample(cx, cy, this.shoreSample).distance;
-        if (!Number.isFinite(f.shoreClr)) f.shoreClr = clr;
+        // A jump of hundreds of px means she was teleported (resize, a re-confinement), not that she
+        // drifted: reseed instead of easing, or the low-pass spends the next two seconds crawling
+        // back and the koi stays visibly the wrong size the whole way.
+        if (!Number.isFinite(f.shoreClr) || Math.abs(clr - f.shoreClr) > 400) f.shoreClr = clr;
         else f.shoreClr += (clr - f.shoreClr) * Math.min(1, (this.frameDt || 1 / 60) * 2.2);
         const reach = Math.abs(BODY.tail) * s;
         if (f.shoreClr < reach) {
@@ -2118,12 +2142,12 @@
       }
       // Depth behind a rock is told mostly by haze, not by shrinking the koi by a third; a big
       // size step here read as the same fish swelling and shrinking as it crossed a pillar.
-      const rawK = (1 - f.depth * (.09 + .02 * p)) * (1 - occ * (p ? .14 : .38)) * view.k * shoreK;
+      const rawK = clamp((1 - f.depth * (.09 + .02 * p)) * (1 - occ * (p ? .14 : .38)) * view.k * shoreK, .3, 1.6);
       // Ease the drawn scale over time as well. Occlusion, bank clearance and swim depth all move
       // a little each frame; without this the animal visibly pulses even when she holds her place.
       if (!Number.isFinite(f.drawK)) f.drawK = rawK;
       else f.drawK += (rawK - f.drawK) * Math.min(1, (this.frameDt || 1 / 60) * 4);
-      const k = f.drawK;
+      const k = clamp(f.drawK, .3, 1.6);
       // Even a shallow run tints what lies under it, but the open pond's heavy fog pushed these koi
       // toward ghostly. Keep enough to bind them to the water and let caustics do the rest.
       // 龙门的水浅，鱼几乎贴着水面游，可那层水色不能省：白鲤一白到底，
